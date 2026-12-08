@@ -230,6 +230,9 @@
       errNameRequired:   '请填写科目名称',
       errCreditsInvalid: '请填写有效学分 (0.5 – 15)',
       errImportFailed:   '导入失败：文件格式不正确或数据已损坏',
+      errStorageFailed:  '浏览器存储空间不足或已被禁用，本次修改可能未保存',
+      errDuplicateCode:  '课程代码已存在，请勿重复录入',
+      errTimeRange:      '课程时间必须在 07:00 至 22:00 之间',
       errNoCourses:      '课程仓库为空！请先在「课程录入与仓库」录入课程，或载入示例课表。',
       errGPAName:        '请填写科目名称',
       errGPACredits:     '请填写有效学分',
@@ -307,6 +310,7 @@
       dbCardTitle:      '🗄️ 浏览器数据库 (IndexedDB)',
       dbCardDesc:       '纯本地结构化事务数据库，数据持久保存，无需上传云端；支持灵活清理历史学期。',
       idbStatusActive:  'IndexedDB: 运行正常 · 双重镜像持久化',
+      idbStatusFallback:'IndexedDB: 不可用 · 已回退到 LocalStorage',
       dbChipSemesters:  '学期数:',
       dbChipCourses:    '课程总计:',
       dbChipGpa:        '成绩记录:',
@@ -466,6 +470,9 @@
       errNameRequired:   'Please enter a course name',
       errCreditsInvalid: 'Please enter valid credits (0.5 – 15)',
       errImportFailed:   'Import failed: invalid or corrupted file format',
+      errStorageFailed:  'Browser storage is unavailable or full; this change may not be saved',
+      errDuplicateCode:  'This course code already exists',
+      errTimeRange:      'Course time must be between 07:00 and 22:00',
       errNoCourses:      'Repository is empty! Add courses in the "Courses & Repo" tab, or load the sample schedule.',
       errGPAName:        'Please enter a course name',
       errGPACredits:     'Please enter valid credits',
@@ -543,6 +550,7 @@
       dbCardTitle:      '🗄️ Browser Database (IndexedDB)',
       dbCardDesc:       'Pure client-side structured database with dual-layer mirror persistence; easily clean past records on demand.',
       idbStatusActive:  'IndexedDB: Active & Healthy · Dual-Layer Mirroring',
+      idbStatusFallback:'IndexedDB: Unavailable · Using LocalStorage fallback',
       dbChipSemesters:  'Semesters:',
       dbChipCourses:    'Total Courses:',
       dbChipGpa:        'Grade Records:',
@@ -706,10 +714,13 @@
   ================================================================ */
   const IDB = {
     _db: null,
+    available: false,
 
     async init() {
       if (!window.indexedDB) {
         console.warn('[IDB] IndexedDB not available, falling back to LocalStorage only.');
+        this.available = false;
+        this.updateStatus();
         return null;
       }
       return new Promise((resolve) => {
@@ -733,13 +744,25 @@
         };
         req.onsuccess = (e) => {
           this._db = e.target.result;
+          this.available = true;
+          this.updateStatus();
           resolve(this._db);
         };
         req.onerror = (e) => {
           console.warn('[IDB] Open error:', e);
+          this.available = false;
+          this.updateStatus();
           resolve(null);
         };
       });
+    },
+
+    updateStatus() {
+      const el = document.getElementById('idb-status-text');
+      if (!el) return;
+      el.textContent = this.available
+        ? t('idbStatusActive')
+        : t('idbStatusFallback');
     },
 
     async syncFromState() {
@@ -763,11 +786,19 @@
         // Courses store
         const courseStore = tx.objectStore('courses');
         courseStore.clear();
-        (state.courses || []).forEach(c => courseStore.put({ ...c, semesterId: state.currentSemesterId }));
+        (state.courses || []).forEach(c => courseStore.put({
+          ...c,
+          id: `${state.currentSemesterId}:${c.id}`,
+          semesterId: state.currentSemesterId
+        }));
         if (state.allSemestersData) {
           Object.entries(state.allSemestersData).forEach(([semId, semData]) => {
             if (semId !== state.currentSemesterId && semData && semData.courses) {
-              semData.courses.forEach(c => courseStore.put({ ...c, semesterId: semId }));
+              semData.courses.forEach(c => courseStore.put({
+                ...c,
+                id: `${semId}:${c.id}`,
+                semesterId: semId
+              }));
             }
           });
         }
@@ -775,11 +806,19 @@
         // GPA store
         const gpaStore = tx.objectStore('gpa');
         gpaStore.clear();
-        (state.gpaRecords || []).forEach(g => gpaStore.put({ ...g, semesterId: state.currentSemesterId }));
+        (state.gpaRecords || []).forEach(g => gpaStore.put({
+          ...g,
+          id: `${state.currentSemesterId}:${g.id}`,
+          semesterId: state.currentSemesterId
+        }));
         if (state.allSemestersData) {
           Object.entries(state.allSemestersData).forEach(([semId, semData]) => {
             if (semId !== state.currentSemesterId && semData && semData.gpaRecords) {
-              semData.gpaRecords.forEach(g => gpaStore.put({ ...g, semesterId: semId }));
+              semData.gpaRecords.forEach(g => gpaStore.put({
+                ...g,
+                id: `${semId}:${g.id}`,
+                semesterId: semId
+              }));
             }
           });
         }
@@ -793,21 +832,86 @@
      STORAGE HELPERS
   ================================================================ */
 
+  function safeJsonParse(raw, fallback) {
+    if (!raw) return fallback;
+    try {
+      const value = JSON.parse(raw);
+      return value == null ? fallback : value;
+    } catch (e) {
+      console.warn('[FP] Invalid stored JSON:', e);
+      return fallback;
+    }
+  }
+
+  function sanitizeCourses(courses) {
+    if (!Array.isArray(courses)) return [];
+    return courses.filter(c => c && typeof c === 'object').map(c => {
+      const rawStart = /^\d{2}:\d{2}$/.test(String(c.startTime || '')) ? c.startTime : '08:00';
+      const rawEnd = /^\d{2}:\d{2}$/.test(String(c.endTime || '')) ? c.endTime : '09:40';
+      let startMin = timeToMinutes(rawStart);
+      let endMin = timeToMinutes(rawEnd);
+      startMin = Math.max(TT.START_MIN, Math.min(TT.END_MIN - 1, startMin));
+      endMin = Math.max(TT.START_MIN + 1, Math.min(TT.END_MIN, endMin));
+      if (endMin <= startMin) endMin = Math.min(TT.END_MIN, startMin + 30);
+      const startTime = `${String(Math.floor(startMin / 60)).padStart(2,'0')}:${String(startMin % 60).padStart(2,'0')}`;
+      const endTime = `${String(Math.floor(endMin / 60)).padStart(2,'0')}:${String(endMin % 60).padStart(2,'0')}`;
+      return {
+      id: String(c.id || uid()),
+      code: String(c.code || '').trim().slice(0, 30),
+      name: String(c.name || '').trim().slice(0, 80),
+      credits: Math.max(0.5, Math.min(15, Number(c.credits) || 0.5)),
+      day: String(['1','2','3','4','5'].includes(String(c.day)) ? c.day : '1'),
+      startTime,
+      endTime,
+      isMandatory: Boolean(c.isMandatory),
+      isTight: Boolean(c.isTight),
+      rating: Math.max(1, Math.min(5, Number(c.rating) || 3)),
+      remarks: String(c.remarks || '').slice(0, 300)
+      };
+    }).filter(c => c.code && c.name);
+  }
+
+  function sanitizeGpaRecords(records) {
+    if (!Array.isArray(records)) return [];
+    return records.filter(r => r && typeof r === 'object').map(r => ({
+      id: String(r.id || uid()),
+      name: String(r.name || '').trim().slice(0, 80),
+      credits: Math.max(0.5, Math.min(15, Number(r.credits) || 0.5)),
+      score: Math.max(0, Math.min(100, Number(r.score) || 0))
+    })).filter(r => r.name);
+  }
+
   /** Loads all persisted state from localStorage. */
   function loadAll() {
     try {
       state.lang              = localStorage.getItem(SK.LANG)        || 'zh';
       state.theme             = localStorage.getItem(SK.THEME)       || 'light';
       state.currentSemesterId = localStorage.getItem(SK.CURRENT_SEM) || 'sem_default';
-      state.semesters         = JSON.parse(localStorage.getItem(SK.SEMESTERS) || 'null') || [
+      state.semesters         = safeJsonParse(localStorage.getItem(SK.SEMESTERS), [
+        { id: 'sem_default', nameZh: '大一 第一学期', nameEn: 'Year 1 Fall Semester', createdAt: Date.now() }
+      ]);
+      if (!Array.isArray(state.semesters)) state.semesters = [
         { id: 'sem_default', nameZh: '大一 第一学期', nameEn: 'Year 1 Fall Semester', createdAt: Date.now() }
       ];
-      state.allSemestersData  = JSON.parse(localStorage.getItem(SK.ALL_SEM_DATA) || 'null') || {};
+      state.allSemestersData  = safeJsonParse(localStorage.getItem(SK.ALL_SEM_DATA), {});
+      if (!state.allSemestersData || typeof state.allSemestersData !== 'object') state.allSemestersData = {};
+      Object.entries(state.allSemestersData).forEach(([semId, semData]) => {
+        if (!semData || typeof semData !== 'object') {
+          delete state.allSemestersData[semId];
+          return;
+        }
+        semData.courses = sanitizeCourses(semData.courses);
+        semData.selectedIds = Array.isArray(semData.selectedIds)
+          ? semData.selectedIds.filter(id => typeof id === 'string')
+          : [];
+        semData.targetCredits = Math.max(6, Math.min(32, Number(semData.targetCredits) || 16));
+        semData.gpaRecords = sanitizeGpaRecords(semData.gpaRecords);
+      });
 
-      state.courses       = JSON.parse(localStorage.getItem(SK.COURSES)  || 'null') || [];
-      state.selectedIds   = JSON.parse(localStorage.getItem(SK.SELECTED) || 'null') || [];
-      state.targetCredits = parseFloat(localStorage.getItem(SK.TARGET)) || 16;
-      state.gpaRecords    = JSON.parse(localStorage.getItem(SK.GPA)      || 'null') || [];
+      state.courses       = sanitizeCourses(safeJsonParse(localStorage.getItem(SK.COURSES), []));
+      state.selectedIds   = safeJsonParse(localStorage.getItem(SK.SELECTED), []).filter(id => typeof id === 'string');
+      state.targetCredits = Math.max(6, Math.min(32, parseFloat(localStorage.getItem(SK.TARGET)) || 16));
+      state.gpaRecords    = sanitizeGpaRecords(safeJsonParse(localStorage.getItem(SK.GPA), []));
 
       // First-run: populate with demo data
       if (state.courses.length === 0) {
@@ -840,15 +944,20 @@
       gpaRecords: state.gpaRecords
     };
 
-    localStorage.setItem(SK.LANG,         state.lang);
-    localStorage.setItem(SK.THEME,        state.theme);
-    localStorage.setItem(SK.CURRENT_SEM,  state.currentSemesterId);
-    localStorage.setItem(SK.SEMESTERS,    JSON.stringify(state.semesters));
-    localStorage.setItem(SK.ALL_SEM_DATA, JSON.stringify(state.allSemestersData));
-    localStorage.setItem(SK.COURSES,      JSON.stringify(state.courses));
-    localStorage.setItem(SK.SELECTED,     JSON.stringify(state.selectedIds));
-    localStorage.setItem(SK.TARGET,       String(state.targetCredits));
-    localStorage.setItem(SK.GPA,          JSON.stringify(state.gpaRecords));
+    try {
+      localStorage.setItem(SK.LANG,         state.lang);
+      localStorage.setItem(SK.THEME,        state.theme);
+      localStorage.setItem(SK.CURRENT_SEM,  state.currentSemesterId);
+      localStorage.setItem(SK.SEMESTERS,    JSON.stringify(state.semesters));
+      localStorage.setItem(SK.ALL_SEM_DATA, JSON.stringify(state.allSemestersData));
+      localStorage.setItem(SK.COURSES,      JSON.stringify(state.courses));
+      localStorage.setItem(SK.SELECTED,     JSON.stringify(state.selectedIds));
+      localStorage.setItem(SK.TARGET,       String(state.targetCredits));
+      localStorage.setItem(SK.GPA,          JSON.stringify(state.gpaRecords));
+    } catch (e) {
+      console.warn('[FP] LocalStorage write failed:', e);
+      showToast(t('errStorageFailed'), 'error', 5000);
+    }
 
     // Dual-layer mirror persistence into browser IndexedDB
     IDB.syncFromState();
@@ -1026,8 +1135,8 @@
     const remCreditsInp = document.getElementById('target-rem-credits');
     if (!targetGpaInp || !remCreditsInp) return;
 
-    const targetGpa = parseFloat(targetGpaInp.value) || 3.70;
-    const remCredits = parseFloat(remCreditsInp.value) || 16.0;
+    const targetGpa = Math.max(0, Math.min(4, parseFloat(targetGpaInp.value) || 3.70));
+    const remCredits = Math.max(1, Math.min(150, parseFloat(remCreditsInp.value) || 16.0));
 
     let currCredits = 0, currTotalGP = 0;
     state.gpaRecords.forEach(r => {
@@ -1541,7 +1650,8 @@
       if (endMin <= TT.START_MIN || startMin >= TT.START_MIN + H) return;
 
       const top    = Math.max(0, (startMin - TT.START_MIN) * TT.PX_PER_MIN);
-      const height = Math.max(20, (endMin - startMin)       * TT.PX_PER_MIN);
+      const unclippedHeight = (endMin - startMin) * TT.PX_PER_MIN;
+      const height = Math.max(20, Math.min(H - top, unclippedHeight));
       // UX-04: stable color by course.id — same color regardless of sort order
       const color  = COLORS[getCourseColorIdx(course.id)];
 
@@ -2082,9 +2192,17 @@
       if (!name)                        { showFormError(t('errNameRequired'));   return; }
       if (isNaN(credits) || credits < 0.5 || credits > 15) { showFormError(t('errCreditsInvalid')); return; }
       if (timeToMinutes(startTime) >= timeToMinutes(endTime)) { showFormError(t('errTimeInvalid')); return; }
+      if (timeToMinutes(startTime) < TT.START_MIN || timeToMinutes(endTime) > TT.END_MIN) {
+        showFormError(t('errTimeRange'));
+        return;
+      }
 
       const existingId = document.getElementById('form-course-id').value;
       const courseData = { code, name, credits, day, startTime, endTime, isMandatory, isTight, rating, remarks };
+      const duplicateCode = state.courses.some(c =>
+        c.id !== existingId && String(c.code).trim().toLowerCase() === code.toLowerCase()
+      );
+      if (duplicateCode) { showFormError(t('errDuplicateCode')); return; }
 
       if (existingId) {
         // Edit existing course
@@ -2112,7 +2230,7 @@
 
       // Basic validation via toast (no modal for minor form issues)
       if (!name)                        { showToast(t('errGPAName'),    'error'); return; }
-      if (isNaN(credits) || credits <= 0) { showToast(t('errGPACredits'), 'error'); return; }
+      if (isNaN(credits) || credits < 0.5 || credits > 15) { showToast(t('errGPACredits'), 'error'); return; }
       if (isNaN(score) || score < 0 || score > 100) { showToast(t('errGPAScore'), 'error'); return; }
 
       state.gpaRecords.unshift({ id: uid(), name, credits, score });
@@ -2171,7 +2289,7 @@
         href: url, download: `课程规划备份_${new Date().toLocaleDateString('zh-CN').replace(/\//g,'-')}.json`
       });
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast(t('toastExported'));
     });
 
@@ -2187,13 +2305,48 @@
         try {
           const parsed = JSON.parse(ev.target.result);
           if (!Array.isArray(parsed.courses) && !parsed.allSemestersData) throw new Error('Invalid format');
-          if (parsed.semesters && Array.isArray(parsed.semesters)) state.semesters = parsed.semesters;
-          if (parsed.allSemestersData) state.allSemestersData = parsed.allSemestersData;
-          if (parsed.currentSemesterId) state.currentSemesterId = parsed.currentSemesterId;
-          state.courses       = Array.isArray(parsed.courses) ? parsed.courses : [];
-          state.selectedIds   = Array.isArray(parsed.selectedIds) ? parsed.selectedIds : [];
-          state.targetCredits = parsed.targetCredits || 16;
-          state.gpaRecords    = Array.isArray(parsed.gpaRecords) ? parsed.gpaRecords : [];
+          if (parsed.semesters && Array.isArray(parsed.semesters)) {
+            state.semesters = parsed.semesters.filter(s => s && typeof s === 'object' && s.id).map(s => ({
+              id: String(s.id),
+              nameZh: String(s.nameZh || s.nameEn || s.id).slice(0, 30),
+              nameEn: String(s.nameEn || s.nameZh || s.id).slice(0, 30),
+              createdAt: Number(s.createdAt) || Date.now()
+            }));
+          }
+          if (!state.semesters.length) {
+            state.semesters = [{ id: 'sem_default', nameZh: '大一 第一学期', nameEn: 'Year 1 Fall Semester', createdAt: Date.now() }];
+          }
+
+          if (parsed.allSemestersData && typeof parsed.allSemestersData === 'object') {
+            state.allSemestersData = {};
+            Object.entries(parsed.allSemestersData).forEach(([semId, semData]) => {
+              if (!semData || typeof semData !== 'object') return;
+              state.allSemestersData[semId] = {
+                courses: sanitizeCourses(semData.courses),
+                selectedIds: Array.isArray(semData.selectedIds) ? semData.selectedIds.filter(id => typeof id === 'string') : [],
+                targetCredits: Math.max(6, Math.min(32, Number(semData.targetCredits) || 16)),
+                gpaRecords: sanitizeGpaRecords(semData.gpaRecords)
+              };
+            });
+          }
+
+          if (parsed.currentSemesterId && state.semesters.some(s => s.id === parsed.currentSemesterId)) {
+            state.currentSemesterId = parsed.currentSemesterId;
+          } else {
+            state.currentSemesterId = state.semesters[0].id;
+          }
+
+          const importedCurrent = state.allSemestersData[state.currentSemesterId];
+          state.courses       = sanitizeCourses(importedCurrent?.courses || parsed.courses);
+          state.selectedIds   = Array.isArray(importedCurrent?.selectedIds)
+            ? importedCurrent.selectedIds.filter(id => typeof id === 'string')
+            : (Array.isArray(parsed.selectedIds) ? parsed.selectedIds.filter(id => typeof id === 'string') : []);
+          state.targetCredits = importedCurrent
+            ? importedCurrent.targetCredits
+            : Math.max(6, Math.min(32, Number(parsed.targetCredits) || 16));
+          state.gpaRecords    = sanitizeGpaRecords(importedCurrent?.gpaRecords || parsed.gpaRecords);
+          if (parsed.lang === 'zh' || parsed.lang === 'en') state.lang = parsed.lang;
+          if (parsed.theme === 'light' || parsed.theme === 'dark') state.theme = parsed.theme;
           saveAll(); renderAll();
           showToast(t('toastImported'), 'success', 4000);
         } catch {

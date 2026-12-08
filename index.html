@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>新生选课 &amp; GPA 规划工具 | Freshman Course Planner</title>
   <meta name="description" content="专为大学新生打造的纯前端离线选课排课、时间冲突检测、智能配课与GPA绩点规划工具。无后端、零联网、纯本地存储。">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -417,14 +414,14 @@
                   <span data-i18n="labelStart">开始时间</span>
                   <span class="required">*</span>
                 </label>
-                <input type="time" id="course-start-time" class="form-input" value="08:00">
+                <input type="time" id="course-start-time" class="form-input" value="08:00" min="07:00" max="22:00">
               </div>
               <div class="form-group flex-1">
                 <label for="course-end-time" class="form-label">
                   <span data-i18n="labelEnd">结束时间</span>
                   <span class="required">*</span>
                 </label>
-                <input type="time" id="course-end-time" class="form-input" value="09:40">
+                <input type="time" id="course-end-time" class="form-input" value="09:40" min="07:00" max="22:00">
               </div>
             </div>
 
